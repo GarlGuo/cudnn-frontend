@@ -1524,7 +1524,7 @@ def test_wgrad_variant_selection_per_architecture():
         assert pick(n=2304, groups=(capacity, capacity)) is reuse, device_type
         assert pick(n=2048, groups=(capacity, capacity)) is dense, device_type
         assert pick(n=1536, groups=(capacity, capacity)) is dense, device_type
-        assert pick(n=3072, groups=(capacity + 1, capacity)) is dense, device_type
+        assert pick(n=3072, groups=(capacity, capacity + 1)) is dense, device_type
         assert pick(n=3072, groups=(capacity, 0, capacity)) is reuse, device_type
         assert pick(n=3072, groups=(256, 256), discrete=True) is stock, device_type
         assert dense_output_token_class(2 * capacity + 1, 2, device_type == "rubin") == 0
@@ -1667,7 +1667,7 @@ _REUSE_CASES = [
     # partial last K tiles with nonzero data after them, empty experts
     pytest.param(1024, (128, 64, 0, 384, 96, 256), 5, id="n1024-partial-experts-then-data", marks=pytest.mark.L0),
     pytest.param(1536, (256, 0, 192, 128), 3, id="n1536-partial-last-expert-then-data", marks=pytest.mark.L0),
-    pytest.param(512, (1000, 24, 512), 2, id="n512-long-partial-then-data", marks=pytest.mark.L1),
+    pytest.param(512, (992, 32, 512), 2, id="n512-long-partial-then-data", marks=pytest.mark.L1),
     pytest.param(768, (0, 0, 0), 3, id="n768-all-empty", marks=pytest.mark.L1),
     pytest.param(768, (0, 0, 256), 2, id="n768-empty-experts-then-data", marks=pytest.mark.L1),
     # starts that are not multiples of 128 (each case keeps the stock kernel's whole-atom SF reads in the buffer)
@@ -1835,6 +1835,94 @@ def test_partial_k_descriptors_stress(monkeypatch, kernel, counter):
         _global_desc_run(problems[launch % 2], "dense", counter=counter, output=output)
         assert_bitwise({"wgrad": output}, expected[launch % 2], f"launch {launch}: {kernel_class.__name__} vs stock")
     assert set(picked[start:]) == {kernel_class}, picked[start:]
+
+
+# Every block-scaled kernel reads an expert's A and B from its first token. With 8-bit token-innermost A or B, a first
+# token that is not a multiple of 16 is an address that is not 16-byte aligned, which TMA does not support (the stock
+# kernel reads the wrong tokens, the dense-output variants fault), so the API rejects such offsets: the compile-time
+# sample always, and the offsets of each execute() under CUDNN_FE_GROUPED_GEMM_VALIDATE_DEVICE_VALUES=1 (they are device
+# data, read on the host only by that check). Starts on 16-token boundaries need not be whole scale blocks or K tiles.
+
+
+@pytest.mark.L0
+def test_wgrad_rejects_unaligned_expert_starts(monkeypatch):
+    from contextlib import nullcontext
+
+    from cudnn.gemm.cutedsl.grouped import backend_utils
+
+    for groups in ((10, 246), (24, 232), (264, 248), (1000, 24), (16, 8, 232)):
+        with pytest.raises(ValueError, match="multiple of 16 tokens"):
+            _global_desc_selection_api(device_type="blackwell", groups=groups)
+    # Starts on 16-token boundaries, and an empty expert at any token, are accepted.
+    for groups in ((16, 240), (48, 208), (16, 10, 0)):
+        _global_desc_selection_api(device_type="blackwell", groups=groups)
+
+    # execute() reads no offsets on the host unless the debug check is on; then it rejects before the launch.
+    api = _global_desc_selection_api(device_type="blackwell", groups=(128, 128))
+    launches = []
+    api._compiled_kernel = lambda *args: launches.append(args)
+    api._workspace_arg, api._workspace_bytes = object(), 16
+    api._get_default_stream = lambda stream: stream
+    monkeypatch.setattr(backend_utils, "_check_not_capturing", lambda stream, what: None)
+    monkeypatch.setattr(backend_utils, "_torch_stream_context", lambda stream, device: nullcontext())
+    a = torch.empty((_GLOBAL_DESC_M, 256), dtype=torch.uint8).view(torch.float8_e4m3fn)
+    b = torch.empty((_GLOBAL_DESC_N, 256), dtype=torch.uint8).view(torch.float8_e4m3fn).t()
+    sfa = torch.empty((_GLOBAL_DESC_M, 8), dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    sfb = torch.empty((_GLOBAL_DESC_N, 8), dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    wgrad = torch.empty((2, _GLOBAL_DESC_M, _GLOBAL_DESC_N), dtype=torch.bfloat16)
+
+    def execute(groups):
+        offsets = torch.tensor(groups, dtype=torch.int32).cumsum(0, dtype=torch.int32)
+        api.execute(a, b, sfa, sfb, offsets, wgrad_tensor=wgrad, current_stream=object())
+
+    execute((10, 246))
+    assert len(launches) == 1
+    monkeypatch.setattr(backend_utils, "DEBUG_VALIDATE_DEVICE_VALUES", True)
+    with pytest.raises(ValueError, match="offsets_tensor: expert 1 starts at token 10"):
+        execute((10, 246))
+    assert len(launches) == 1
+    execute((48, 208))
+    assert len(launches) == 2
+
+
+def _unit_scale_reference(problem):
+    """Set every scale factor of ``problem`` to 1.0 and return its dW: the plain per-expert product of the +-1
+    operands, exact in float32, whatever scale-factor layout the kernels read."""
+    problem["sfa"].view(torch.uint8).fill_(127)
+    problem["sfb"].view(torch.uint8).fill_(127)
+    a, b = problem["a"].float(), problem["b"].float()
+    ends = problem["offsets"].tolist()
+    return torch.stack([a[:, s:e] @ b[s:e, :] for s, e in zip([0] + ends[:-1], ends)]).to(torch.bfloat16)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("kernel", ["dense", "reuse"])
+def test_wgrad_expert_starts_on_16_token_boundaries(monkeypatch, kernel):
+    """Starts that are multiples of 16 but not of 32 (a scale block) or 128 (a K tile): new offsets to an operator
+    compiled for whole K tiles, bitwise against the stock kernel and against a unit-scale reference. 128 tokens of data
+    follow the experts, so the stock scale-factor reads (see _GLOBAL_DESC_CASES) stay inside the buffer; the last
+    layout has full 256-token (Rubin) K tiles. Unaligned offsets are rejected before any launch."""
+    kernel_class = _partial_stress_classes()[kernel]
+    picked = _global_desc_force_kernel(monkeypatch, kernel_class)
+    first = _global_desc_problem((384, 384, 128), 2, seed=41)
+    reference = _unit_scale_reference(first)
+    check_ref_grouped_gemm_wgrad(_global_desc_run(first, "dense"), reference)
+    assert set(picked) == {kernel_class}, picked
+    for index, groups in enumerate(((16, 752, 128), (48, 720, 128), (272, 496, 128))):
+        problem = _global_desc_problem(groups, 2, seed=43 + index)
+        reference = _unit_scale_reference(problem)
+        start = len(picked)
+        dense = _global_desc_run(problem, "dense")
+        assert picked[start:] == [], f"{groups}: new offsets compiled a new operator {picked[start:]}"
+        stock = _global_desc_run(problem, "discrete")
+        assert_bitwise({"wgrad": dense}, snapshot({"wgrad": stock}), f"{groups}: {kernel_class.__name__} vs stock")
+        check_ref_grouped_gemm_wgrad(dense, reference)
+    monkeypatch.setattr(cudnn.gemm.cutedsl.grouped.wgrad.api, "_wgrad_wrapper_memo", {})
+    monkeypatch.setattr(cudnn.gemm.cutedsl.grouped.wgrad.api, "_cache_of_GroupedGemmWgradSm100Objects", {})
+    start = len(picked)
+    with pytest.raises(ValueError, match="multiple of 16 tokens"):
+        _global_desc_run(_global_desc_problem((40, 728, 128), 2, seed=47), "dense")
+    assert picked[start:] == [], picked[start:]
 
 
 # ---------------------------------------------------------------------------
