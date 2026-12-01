@@ -263,6 +263,23 @@ def test_compact_sfa_nvfp4_without_c_matches_dynamic(variant):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("variant", ["nvfp4_stock", "nvfp4_signal"])
+def test_nvfp4_without_c_matches_c_store(variant):
+    """NVFP4 on SF atoms without the C store, whose shared memory goes to the A/B stages (8 instead of 7), over 10 K
+    tiles: D equals the bytes of the stock dynamic scheduler with the C store."""
+    tokens = bs.ROUTINGS["uneven"]
+    problem = bs.make_problem("glu", tokens, k=2560, seed=4, recipe="nvfp4")
+    stock = bs.make_kernel("glu", len(tokens), recipe="nvfp4", use_dynamic_sched=True)
+    expected, _ = bs.Launcher(stock, problem)(problem)
+    kernel = bs.make_kernel("glu", len(tokens), generate_c=False, **bs.variant_options("glu", problem, variant))
+    got, _ = bs.Launcher(kernel, problem)(problem)
+    torch.cuda.synchronize()
+    assert (stock.num_ab_stage, kernel.num_ab_stage) == (7, 8)
+    bs.assert_same_bytes({"d": got["d"]}, {"d": expected["d"]}, f"glu {variant} without C")
+    assert not torch.isnan(got["d"].float()).any()
+
+
+@pytest.mark.L0
 def test_compact_sfa_tmem_layout_bit_reaches_d():
     """SM107 negative control: the compact rows sit in TMEM in the 128-lane SFA layout, which the MMA reads only with the
     instruction descriptor's SFA layout bit (26) set.  The same kernel with that bit cleared reads them as the stock

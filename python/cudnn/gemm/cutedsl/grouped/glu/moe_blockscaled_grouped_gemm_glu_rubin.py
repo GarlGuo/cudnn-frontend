@@ -566,12 +566,13 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
             self.num_bias_stage,
         ) = compute_stages(*stage_args, bias_dtype=stage_bias_dtype)
         self.compact_sfa_setup_stages()
-        # Compact SFA without a C store: the C stages are unused.  Their shared memory goes to the A/B stages when that
-        # adds a whole box of them (NVFP4 with BF16 D: 6 -> 8 stages); otherwise the layout stays as is.
+        # Without a C store the C stages are unused.  Their shared memory goes to the A/B stages when that adds a whole
+        # stage (with compact SFA, a whole box of them); otherwise the layout stays as is.
         self.c_smem = True
-        if self.compact_sfa_sf_warp and not self.generate_c:
+        if not self.generate_c:
             ab_stages = compute_stages(*stage_args, bias_dtype=stage_bias_dtype, c_smem=False)[1]
-            if ab_stages - ab_stages % self.sfa_rows_box_k > self.num_ab_stage:
+            box_k = self.sfa_rows_box_k if self.compact_sfa_sf_warp else 1
+            if ab_stages - ab_stages % box_k > self.num_ab_stage:
                 self.c_smem = False
                 self.num_ab_stage = ab_stages
                 self.compact_sfa_setup_stages()
