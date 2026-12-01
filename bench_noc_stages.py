@@ -1,18 +1,22 @@
 """bench_noc_stages.py: kernel-alone A/B on SM107 (VR200) of cuDNN-FE's Rubin kernels without a C store, new
-(wip/2889-rubin-noc-stages) vs old (f32cf8129, its parent): the C stages' shared memory goes to the A/B stages.
+(wip/2889-rubin-noc-stages) vs old (f32cf8129): the C stages' shared memory goes to the A/B stages only where that adds
+a whole A/B stage and keeps at least 2 D stages (the MXFP8 quant kernel with E4M3 D + SFD).
+
+By default it times only the quant kernel: MXFP8 (the changed config) and NVFP4 with FP32 D (unchanged since the
+revision: a null A/B that shows the harness noise).
 
 Arms (same process, same helpers; only the kernel file differs):
   new  the kernel module imported from the checkout (cudnn on PYTHONPATH)
   old  the same module's file at --old-ref (git show), loaded as a sibling module of the new one
 
-Kernels (--kernels quant,glu):
+Kernels (--kernels, default quant):
   quant  the Rubin quant kernel (FC2) as the API builds it: generate_c=False, C = D, dynamic scheduler, 256x256,
          cluster (2, 1).  A [rows, I] x W2 [E, H, I] -> D [rows, H].
            MXFP8 (sf_vec 32, E8M0): E4M3 D + D_col + row / column SFD (norm const 1).  A/B 8 -> 9, D 6 -> 2.
-           NVFP4 (sf_vec 16, E4M3 scales): D per --nvfp4-d.  fp32: A/B 7 -> 8, D 2 -> 1.  bf16 (with amax): byte-
-           identical code, a null A/B that shows the harness noise.
+           NVFP4 (sf_vec 16, E4M3 scales): D per --nvfp4-d.  fp32 (A/B 7, D 2) and bf16 (with amax; A/B 8, D 1):
+           byte-identical code, null A/Bs.
   glu    the stock Rubin GLU (FC1), NVFP4 only, on SF atoms, generate_c=False, dynamic scheduler, 256x256,
-         cluster (2, 1).  A [rows, H] x W1 [E, 2I, H] -> BF16 D [rows, I].  A/B 7 -> 8.
+         cluster (2, 1).  A [rows, H] x W1 [E, 2I, H] -> BF16 D [rows, I].  A/B 7, byte-identical code (reverted).
 Every cell first runs both arms once on 0xFF-filled outputs and compares all outputs byte for byte (fails loudly
 otherwise), and checks the stage counts above (fails if the import is not the new tree).
 
@@ -24,7 +28,7 @@ old new, the order flipped every sample); the median over --samples of each samp
 
 Usage (one GPU, nothing else running; from a checkout of wip/2889-rubin-noc-stages, nothing else on PYTHONPATH):
   PYTHONPATH=<checkout>/python python bench_noc_stages.py [--models ...] [--ep 4,8] [--recipes mxfp8,nvfp4] \
-      [--kernels quant,glu] [--nvfp4-d fp32] [--tokens 8192] [--samples 10] [--reps 20] [--out results.jsonl]
+      [--kernels quant] [--nvfp4-d fp32] [--tokens 8192] [--samples 10] [--reps 20] [--out results.jsonl]
 CPU compile-only check (no GPU): CUDA_VISIBLE_DEVICES= CUTE_DSL_ARCH=sm_107a ... --compile-only --device cpu --tokens 256
 """
 
@@ -54,7 +58,7 @@ MODULES = {
     "glu": ("cudnn.gemm.cutedsl.grouped.glu.moe_blockscaled_grouped_gemm_glu_rubin", "BlockScaledMoEGroupedGemmGluKernel"),
 }
 # (kernel, recipe, D) -> A/B stages (old, new).
-EXPECTED_STAGES = {("quant", "mxfp8", "e4m3"): (8, 9), ("quant", "nvfp4", "fp32"): (7, 8), ("quant", "nvfp4", "bf16"): (8, 8), ("glu", "nvfp4", "bf16"): (7, 8)}
+EXPECTED_STAGES = {("quant", "mxfp8", "e4m3"): (8, 9), ("quant", "nvfp4", "fp32"): (7, 7), ("quant", "nvfp4", "bf16"): (8, 8), ("glu", "nvfp4", "bf16"): (7, 7)}
 
 
 def load_kernel_classes(kernel, old_ref, tmpdir):
@@ -258,8 +262,8 @@ def main():
     parser.add_argument("--models", default=",".join(MODEL_SHAPES))
     parser.add_argument("--ep", default="4,8")
     parser.add_argument("--recipes", default="mxfp8,nvfp4")
-    parser.add_argument("--kernels", default="quant,glu")
-    parser.add_argument("--nvfp4-d", default="fp32", help="the NVFP4 quant kernel's D: fp32 (changed) or bf16 (null A/B)")
+    parser.add_argument("--kernels", default="quant")
+    parser.add_argument("--nvfp4-d", default="fp32", help="the NVFP4 quant kernel's D: fp32 or bf16 (both unchanged: null A/Bs)")
     parser.add_argument("--old-ref", default="f32cf8129")
     parser.add_argument("--tokens", type=int, default=8192)
     parser.add_argument("--samples", type=int, default=10)
