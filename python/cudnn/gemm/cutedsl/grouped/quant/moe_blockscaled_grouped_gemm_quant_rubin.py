@@ -426,10 +426,12 @@ class BlockScaledMoEGroupedGemmQuantKernel:
         stage_kwargs = dict(bias_dtype=self.bias_dtype if self.enable_bias else None, enable_breuse=self.enable_breuse)
         stages = self._compute_stages(*stage_args, generate_c=True, **stage_kwargs)
         # Without a C store the C stages are unused.  Their shared memory goes to the A/B stages when that adds a whole
-        # stage; otherwise the layout stays as is, extra D stages included.
+        # stage and leaves at least 2 D stages (MXFP8 with E4M3 D + SFD at 256x256: A/B 8 -> 9, D 6 -> 2).  A single D
+        # stage exposes the epilogue and costs more than the A/B stage gains (NVFP4 with FP32 D at 256x256, A/B 7 -> 8
+        # and D 2 -> 1, measured 31-44% slower on VR200), so otherwise the layout stays as is, extra D stages included.
         if not self.generate_c:
             no_c_stages = self._compute_stages(*stage_args, generate_c=False, **stage_kwargs)
-            if no_c_stages[1] > stages[1]:
+            if no_c_stages[1] > stages[1] and no_c_stages[3] >= 2:
                 stages = no_c_stages
         (
             self.num_acc_stage,
