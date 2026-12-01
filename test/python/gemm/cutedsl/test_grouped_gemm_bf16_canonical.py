@@ -3,6 +3,10 @@
 
 """Canonical layouts for the BF16 grouped GEMM backends."""
 
+import os
+import subprocess
+import sys
+
 import pytest
 import torch
 
@@ -194,20 +198,33 @@ def test_class_api_rejects_layout_mismatch():
         api.execute(a_tensor=problem["a"], **kwargs)
 
 
-def test_dglu_and_wgrad_size_shared_memory_for_the_device():
-    """The BF16 dGLU and wgrad kernels size their A/B stages for the device's shared memory (SM107: 334848 B)."""
-    import cutlass
+_SMEM_CAPACITY_CHILD = """
+import cutlass
+from cudnn.gemm.cutedsl.grouped.dglu.moe_grouped_gemm_dglu_dbias import MoEGroupedGemmDgluDbiasBf16Kernel
+from cudnn.gemm.cutedsl.grouped.glu.moe_grouped_gemm_glu_bias import MoEGroupedGemmGluBiasBf16Kernel
+from cudnn.gemm.cutedsl.grouped.unfused.moe_grouped_gemm import MoEGroupedGemmBf16Kernel
+from cudnn.gemm.cutedsl.grouped.wgrad.moe_grouped_gemm_wgrad import MoEGroupedGemmWgradBF16Kernel
 
+common = dict(acc_dtype=cutlass.Float32, use_2cta_instrs=True, mma_tiler_mn=(256, 256), cluster_shape_mn=(2, 1))
+print(
+    MoEGroupedGemmBf16Kernel(**common, vectorized_f32=False, generate_c=False, enable_bias=False, expert_cnt=2).num_smem_capacity,
+    MoEGroupedGemmGluBiasBf16Kernel(**common, vectorized_f32=False, expert_cnt=2).num_smem_capacity,
+    MoEGroupedGemmDgluDbiasBf16Kernel(**common, vectorized_f32=False, expert_cnt=2).num_smem_capacity,
+    MoEGroupedGemmWgradBF16Kernel(**common, expert_cnt=2).smem_capacity,
+)
+"""
+
+
+@pytest.mark.parametrize("target", ["sm_100", "sm_103", "sm_107"])
+def test_kernels_size_shared_memory_for_the_compile_target(target):
+    """The four BF16 kernels size their A/B stages for the DSL compile target's shared memory (SM107: 334848 B).
+
+    Each target is set through CUTE_DSL_ARCH in a fresh process; only the kernel objects are constructed.
+    """
     from cudnn._cutlass_compat import get_smem_capacity_in_bytes
-    from cudnn.gemm.cutedsl.grouped.dglu.moe_grouped_gemm_dglu_dbias import MoEGroupedGemmDgluDbiasBf16Kernel
-    from cudnn.gemm.cutedsl.grouped.wgrad.moe_grouped_gemm_wgrad import MoEGroupedGemmWgradBF16Kernel
 
-    common = dict(acc_dtype=cutlass.Float32, use_2cta_instrs=True, mma_tiler_mn=(256, 256), cluster_shape_mn=(2, 1))
-    kernels = {
-        "dglu": (MoEGroupedGemmDgluDbiasBf16Kernel(**common, vectorized_f32=False, expert_cnt=2), "num_smem_capacity"),
-        "wgrad": (MoEGroupedGemmWgradBF16Kernel(**common, expert_cnt=2), "smem_capacity"),
-    }
-    major, minor = torch.cuda.get_device_capability()
-    expected = get_smem_capacity_in_bytes(f"sm_{major}{minor}")
-    for name, (kernel, attribute) in kernels.items():
-        assert getattr(kernel, attribute) == expected, name
+    env = dict(os.environ, CUTE_DSL_ARCH=f"{target}a")
+    proc = subprocess.run([sys.executable, "-c", _SMEM_CAPACITY_CHILD], env=env, capture_output=True, text=True, timeout=300)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    capacities = [int(value) for value in proc.stdout.split()[-4:]]
+    assert capacities == [get_smem_capacity_in_bytes(target)] * 4, (target, capacities)

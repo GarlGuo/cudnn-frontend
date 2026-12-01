@@ -204,8 +204,7 @@ the caller must also ensure that the allocations behind `b_ptrs` do not
 overlap the output. Output storage must remain alive until the launch stream
 finishes. This option currently rejects JAX, block-scaled operands, and
 non-BF16 `C` or `D_row`; their existing default paths are unchanged. With
-dSwiGLU it accepts both `glu_layout` values; `gate_then_up` keeps its
-SM100/SM103 limit.
+dSwiGLU it accepts both `glu_layout` values, on SM100/SM103/SM107.
 
 ```python
 activation = torch.empty((M, N, 1), device=a.device, dtype=torch.bfloat16)
@@ -230,15 +229,16 @@ FC1 dgrad/wgrad GEMMs without a gradient permutation. B is the FC2 weight;
 its layout does not change. The default `glu_layout="interleaved_32"`
 preserves the existing contract below.
 
-This option requires SM100/SM103, Torch tensors, dSwiGLU, BF16 saved C,
-and N divisible by 128. It supports BF16 inputs with BF16 outputs; NVFP4
+This option requires Torch tensors, dSwiGLU, BF16 saved C, and N divisible
+by 128. BF16 inputs run on SM100/SM103/SM107; NVFP4 and MXFP8 inputs run on
+SM100/SM103. It supports BF16 inputs with BF16 outputs; NVFP4
 E2M1 inputs with E4M3 block-16 scales and BF16 outputs; and MXFP8 E4M3
 inputs with E8M0 block-32 scales and E4M3 row/column outputs. Both packed and
 discrete FC2 weights are supported, subject to the existing weight-major
 restrictions, as is global/per-expert MXFP8 column-scale storage.
 `supports_gate_then_up_precisions` advertises the supported precision names
-(`"bf16"`, `"nvfp4"`, `"mxfp8"`). JAX and SM107 do not acquire canonical
-branch support from this option. The existing 256-row token-padding
+(`"bf16"`, `"nvfp4"`, `"mxfp8"`). JAX and the block-scaled inputs on SM107 do not
+acquire canonical branch support from this option. The existing 256-row token-padding
 requirement remains. `supports_glu_layouts` advertises branch-order support;
 `supports_canonical_layouts` describes only tensor ranks and strides.
 
